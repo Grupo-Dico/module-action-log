@@ -12,6 +12,47 @@ Una fila por acción del admin (mismo formato que el Action Log de Adobe Commerc
 - Valores sensibles (contraseñas, tokens, API keys, campos cifrados) se guardan enmascarados (`********`).
 - **Result** es *Failure* si la acción muestra un mensaje de error o responde con código HTTP >= 400.
 
+## Cómo funciona (proceso)
+El módulo escucha eventos del área **adminhtml** (`etc/adminhtml/events.xml`), así que nada de esto corre en frontend, API, CLI ni cron. Cada petición del admin genera como máximo **una fila** en la tabla `gdm_admin_action_log`.
+
+1. **Inicio de la petición** (`controller_action_predispatch` → `Observer/ControllerPredispatch`): toma el usuario de la sesión admin y lo guarda en `Model/RequestCollector` (un buffer compartido durante la petición). Se guarda al inicio porque en un logout la sesión ya no existe al terminar. También registra un `register_shutdown_function` como respaldo, por si el controlador termina con `exit`, una redirección o un error fatal y nunca llega al paso 3.
+2. **Durante la petición** (`model_save_after` / `model_delete_after` → `Observer/ModelChange`): por cada modelo que se guarda o elimina, `Model/ChangeDetector` compara `getOrigData()` contra `getData()` y arma la lista de campos con valor anterior y nuevo:
+   - Sin datos originales → `create`; con datos originales → `update`; evento de borrado → `delete`.
+   - Solo considera campos escalares. Omite los campos de `ignoredFields` y los modelos de `ignoredClasses` (`etc/di.xml`).
+   - Compara números como números (`10` = `10.0000`) y trata `null` y `''` como iguales, para no registrar cambios falsos.
+   - Enmascara con `********` los campos cuyo nombre coincide con contraseña, token, API key, hash, etc.
+   - Corta los valores a 1,000 caracteres y guarda hasta 200 entidades por petición.
+   - Para Stores > Configuration (`Magento\Framework\App\Config\Value`) registra la ruta y el scope (`ruta [scope/id]`), y oculta el valor si el campo está cifrado.
+   - Los cambios se acumulan en `RequestCollector`; todavía no se escribe nada.
+3. **Fin de la petición** (`controller_action_postdispatch` → `Observer/ControllerPostdispatch` → `Model/RequestLogger::flush()`), o el respaldo de shutdown si no hubo postdispatch:
+   - Sale sin registrar si el módulo está apagado, no hay usuario admin o la acción está en `ignoredActions` (login, bookmarks de grids, búsqueda global, notificaciones).
+   - `Model/ActionResolver` convierte el *full action name* (p. ej. `catalog_product_save`) en la **acción** (`save`, `delete`, `mass_action`, `flush`, `export`, `import`, `login`, `logout`, `listing`, `view`) mediante expresiones regulares, y en el **grupo** (p. ej. *Products*) por el prefijo más largo configurado en `di.xml`.
+   - Las vistas y listados sin cambios de datos solo se guardan si *Log Views and Listings* está activo.
+   - **Result** = *Failure* si la respuesta tiene código HTTP >= 400 o hay mensajes de error en el admin; si no, *Success*.
+   - **Details** toma los IDs de la petición (`id`, `product_id`, `section`, `selected[]`, etc.); si no hay, usa `Clase#id` de las primeras entidades modificadas.
+   - `Model/Logger` inserta la fila directamente por SQL (no por modelo, para no disparar otra vez `model_save_after`). Agrega la IP con `RemoteAddress` y guarda las entidades como JSON en la columna `changes`. Una bandera evita escribir dos veces la misma petición.
+4. **Inicio de sesión**: `backend_auth_user_login_success` y `backend_auth_user_login_failed` (`Observer/LoginSuccess`, `Observer/LoginFailed`) escriben su propia fila con acción `login` y resultado *Success* o *Failure*. En el intento fallido se guarda el usuario que se tecleó.
+5. **Consulta**: System > Tools > Action Log (`Controller/Adminhtml/Log/Index` + `ui_component/gdm_actionlog_listing.xml`) muestra el grid con filtros y exportación. El enlace *View* (`Controller/Adminhtml/Log/View` + `templates/log/view.phtml`) abre el detalle con una tabla Campo / Valor anterior / Valor nuevo por entidad. Todo el contenido se escapa al mostrarse.
+6. **Limpieza**: el cron `gdm_admin_action_log_cleanup` (`Cron/Cleanup`) borra en lotes de 10,000 los registros con `created_at` más antiguo que la retención configurada. La hora se guarda como expresión cron en `gdm_actionlog/general/cron_expr` al guardar *Cleanup Time* (`Model/Config/Backend/CleanupTime`). Con retención *Forever* no se borra nada.
+
+Si cualquier paso del registro falla, el error se escribe en `var/log/system.log` (`GDMexico_AdminActionLog: ...`) y la operación del admin continúa normalmente.
+
+### Tabla `gdm_admin_action_log`
+| Columna | Contenido |
+|---|---|
+| `log_id` | ID autoincremental |
+| `created_at` | Fecha y hora (UTC) |
+| `user_id`, `username` | Usuario admin |
+| `ip` | IP del cliente |
+| `action_group` | Grupo (Products, CMS Pages, System Configuration…) |
+| `action` | save, delete, mass_action, flush, export, import, login, logout, listing, view |
+| `result` | success / failure |
+| `request_action` | Full action name del controlador |
+| `details` | IDs afectados (máx. 255 caracteres) |
+| `changes` | JSON `{"entities":[{type,id,label,action,changes:{campo:{old,new}}}]}` |
+
+Índices en `created_at`, `user_id` y `action`.
+
 ## Qué NO registra
 
 - Cambios hechos fuera del área admin (CLI, cron, API REST, importaciones por consola).
@@ -65,5 +106,14 @@ Compatibilidad: Magento 2.4.2 a 2.4.9, PHP 7.4 a 8.5 (el código evita sintaxis 
 2. Eliminar un bloque CMS de prueba; confirmar acción `delete`.
 3. Iniciar sesión con contraseña incorrecta; confirmar `login_failed`.
 4. Exportar a CSV con un filtro de fecha.
-5. Cambiar retención a 1 mes, insertar un registro con `created_at` de hace 2 meses y ejecutar `php bin/magento cron:run`; confirmar que se elimina.
+5. Cambiar retención a 1 mes, insertar un registro con `created_at` de hace 2 meses y otro de hace 10 días, y ejecutar el job de limpieza (ver *Pruebas de Desarrollo*); confirmar que solo se elimina el de hace 2 meses.
 6. Medir el tiempo de guardado de un producto con y sin el módulo.
+
+### Pruebas de Desarrollo (requieren SQL, CLI o cron)
+`php bin/magento cron:run` solo ejecuta los jobs ya programados para esa hora. Para correr la limpieza en el momento:
+```bash
+php -r 'require "app/bootstrap.php"; $om = \Magento\Framework\App\Bootstrap::create(BP, $_SERVER)->getObjectManager(); $om->get(\Magento\Framework\App\State::class)->setAreaCode("crontab"); $om->get(\GDMexico\AdminActionLog\Cron\Cleanup::class)->execute(); echo "cleanup ok\n";'
+```
+- **Limpieza (1 mes)**: `config:set gdm_actionlog/general/retention_days 30`, insertar una fila con `created_at = NOW() - INTERVAL 60 DAY` y otra con `NOW() - INTERVAL 10 DAY`, correr la limpieza. Resultado: queda solo la de 10 días.
+- **Retención Siempre**: `config:set gdm_actionlog/general/retention_days 0`, insertar una fila de 60 días, correr la limpieza. Resultado: la fila se conserva.
+- **Fuera del admin**: anotar `MAX(log_id)`, cambiar un valor con `bin/magento config:set` y otro por API REST. Resultado: no hay filas nuevas con `log_id` mayor.
